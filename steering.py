@@ -71,6 +71,15 @@ def load_audio_bytes(audio_bytes: bytes, filename: str = "audio.wav") -> Tuple[n
             os.unlink(tmp_wav_path)
 
 
+def trim_silence(wav: np.ndarray, sr: int, top_db: float = 35.0, pad_sec: float = 0.1) -> np.ndarray:
+    """Cut dead air from both ends, keeping `pad_sec` around the speech."""
+    _, (start, end) = librosa.effects.trim(wav, top_db=top_db)
+    if end <= start:
+        return wav
+    pad = int(pad_sec * sr)
+    return wav[max(0, start - pad) : end + pad]
+
+
 def project_embedding(
     embedding: np.ndarray,
     mean: np.ndarray,
@@ -129,3 +138,30 @@ def steer_embedding(
             x = x * (orig_norm / new_norm)
 
     return x.astype(np.float32)
+
+
+def blend_embeddings(a: np.ndarray, b: np.ndarray, amount: float) -> np.ndarray:
+    """Slide embedding `a` toward `b` in float32 (0 = a, 1 = b).
+
+    Averaging two voices shrinks the vector, so the result is rescaled to the L2 norm
+    interpolated between the two endpoints.
+    """
+    x_a = np.asarray(a, dtype=np.float32).reshape(-1)
+    x_b = np.asarray(b, dtype=np.float32).reshape(-1)
+    t = float(amount)
+    x = (1.0 - t) * x_a + t * x_b
+    target_norm = (1.0 - t) * float(np.linalg.norm(x_a)) + t * float(np.linalg.norm(x_b))
+    norm = float(np.linalg.norm(x))
+    if norm > 1e-8:
+        x = x * (target_norm / norm)
+    return x.astype(np.float32)
+
+
+def blend_position(embedding: np.ndarray, a: np.ndarray, b: np.ndarray) -> float | None:
+    """Where `embedding` falls on the line from `a` (0) to `b` (1), or None if a and b coincide."""
+    x_a = np.asarray(a, dtype=np.float32).reshape(-1)
+    d = np.asarray(b, dtype=np.float32).reshape(-1) - x_a
+    denom = float(np.dot(d, d))
+    if denom < 1e-8:
+        return None
+    return float(np.dot(np.asarray(embedding, dtype=np.float32).reshape(-1) - x_a, d)) / denom

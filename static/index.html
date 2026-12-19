@@ -454,6 +454,23 @@
       .voice-source-grid { grid-template-columns: 1fr; }
     }
 
+    .blend-source-grid {
+      display: grid;
+      grid-template-columns: minmax(0, 1fr) auto;
+      gap: 8px;
+      align-items: end;
+    }
+
+    .blend-takes-row {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      margin-top: 10px;
+    }
+
+    .blend-takes-row .toggle-label { flex-shrink: 0; }
+    .blend-takes-row select { width: auto; padding: 4px 8px; }
+
     .voice-filter-row {
       display: flex;
       gap: 8px;
@@ -1096,6 +1113,45 @@
         </div>
       </section>
 
+      <section class="panel" id="blendPanel">
+        <div class="panel-header">
+          <h2 class="panel-title">Blend Toward a Second Voice</h2>
+          <span style="font-size: 11.5px; color: var(--text-muted);">Base voice = A · second voice = B</span>
+        </div>
+        <div id="blendPanelBody">
+          <div class="blend-source-grid">
+            <div>
+              <label class="field-label" for="blendSelect">Voice B (only its embedding is used, no transcript needed)</label>
+              <select id="blendSelect"></select>
+            </div>
+            <input type="file" id="blendUpload" accept=".wav,.flac,.mp3,.ogg,.m4a,.webm,audio/*" hidden />
+            <button class="btn" id="blendUploadBtn" type="button">Upload Voice B</button>
+          </div>
+          <div class="pc-row" id="blendRow" style="margin-top: 10px;">
+            <div class="pc-top">
+              <span class="pc-name">A → B</span>
+              <div class="pc-val" id="blendVal">0%</div>
+            </div>
+            <div class="slider-wrap">
+              <input type="range" class="pc-slider" id="blendSlider" min="0" max="100" step="1" value="0" aria-label="Blend from voice A to voice B" />
+            </div>
+            <div class="pc-legend"><span>← A</span><span>B →</span></div>
+          </div>
+          <div class="blend-takes-row">
+            <label class="toggle-label" for="blendTakes">Takes per Generate
+              <select id="blendTakes">
+                <option>1</option><option>2</option><option selected>4</option><option>8</option>
+              </select>
+            </label>
+            <span class="pc-hint">With A's audio in context, takes stay near A up to about 60%, then some jump toward B. Make several and pick by ear.</span>
+          </div>
+          <div class="disabled-note" id="blendNote">
+            <span id="blendNoteText"></span>
+            <button type="button" class="inline-link-btn" id="blendSwitchBtn" data-quick-switch="mlx-community/Qwen3-TTS-12Hz-1.7B-Base-bf16">Switch to Base</button>
+          </div>
+        </div>
+      </section>
+
       <section class="panel" id="slidersPanel">
         <div class="panel-header">
           <div class="tab-bar" role="tablist">
@@ -1288,6 +1344,8 @@
       currentVoiceId: null,
       targets: [],         // current PCA slider values (length K)
       attrDeltas: [],      // current attribute steering deltas (length M, default 0)
+      blendVoiceId: null,  // voice B, or null for no blend
+      blendAmount: 0,      // 0 = base voice A, 1 = voice B
       history: [],         // generated clips
       isGenerating: false,
       mediaRecorder: null,
@@ -1351,13 +1409,68 @@
       $("preserveNormToggle").disabled = isPure;
       $("slidersDisabledNote").classList.toggle("visible", isPure);
       $("pcaMapBody").classList.toggle("control-disabled", isPure);
+      $("blendPanelBody").classList.toggle("control-disabled", isPure);
       $("pcaMapSubtitle").textContent = isPure
         ? "Disabled in Pure VoiceDesign mode"
         : "Click or drag to steer live";
     }
 
+    function updateBlendUi() {
+      const voice = state.voices[state.currentVoiceId];
+      const hasB = Boolean(state.blendVoiceId);
+      $("blendSlider").disabled = !hasB;
+      $("blendRow").classList.toggle("control-disabled", !hasB);
+      $("blendRow").classList.toggle("modified", hasB && state.blendAmount > 0);
+      $("blendSlider").value = Math.round(state.blendAmount * 100);
+      $("blendVal").textContent = `${Math.round(state.blendAmount * 100)}%`;
+
+      // Say so when A's recording is not in context, because then only the embeddings are blended
+      const isBase = Boolean(state.meta && state.meta.supports_icl);
+      let note = "";
+      if (hasB && voice && voice.id !== "none") {
+        if (!voice.has_icl) {
+          note = "Voice A has no transcript, so only its embedding is used. Upload A with its Reference Transcript to keep its delivery.";
+        } else if (!isBase) {
+          note = "Voice A's audio and transcript are only used by the Base model.";
+        } else if (!$("useIclToggle").checked) {
+          note = "ICL is off, so voice A's audio and transcript are not used.";
+        }
+      }
+      $("blendNoteText").textContent = note;
+      $("blendNote").classList.toggle("visible", Boolean(note));
+      $("blendSwitchBtn").style.display = isBase ? "none" : "";
+    }
+
+    function renderBlendDropdown() {
+      const sel = $("blendSelect");
+      sel.innerHTML = "";
+      sel.appendChild(new Option("None (no blend)", ""));
+      const ids = state.voiceOrder.filter((id) => id !== "none" && state.voices[id]);
+      const uploaded = ids.filter((id) => id.startsWith("custom_"));
+      for (const [label, group] of [["Uploaded / Imported", uploaded], ["Presets", ids.filter((id) => !id.startsWith("custom_"))]]) {
+        if (!group.length) continue;
+        const og = document.createElement("optgroup");
+        og.label = label;
+        group.forEach((id) => og.appendChild(new Option(state.voices[id].label, id)));
+        sel.appendChild(og);
+      }
+      // A model switch can remove the chosen voice (CustomVoice built-ins)
+      if (state.blendVoiceId && !state.voices[state.blendVoiceId]) setBlend(null, 0);
+      sel.value = state.blendVoiceId || "";
+    }
+
+    const DEFAULT_BLEND = 0.8;  // below ~0.7, A's audio context usually wins and nothing audible changes
+
+    function setBlend(voiceId, amount) {
+      state.blendVoiceId = voiceId || null;
+      state.blendAmount = state.blendVoiceId ? amount : 0;
+      $("blendSelect").value = state.blendVoiceId || "";
+      updateRecipeBar();
+    }
+
     function updateRecipeBar() {
       if (!state.meta) return;
+      updateBlendUi();
       const voice = state.voices[state.currentVoiceId];
       if (!voice) return;
       if (voice.id === "none") {
@@ -1383,6 +1496,9 @@
         const d = (state.attrDeltas[j] || 0) / Math.max(attr.std, 1e-6);
         if (Math.abs(d) >= 0.08) shifts.push(`${attr.name.replace(" Accent", "")} ${d >= 0 ? "+" : ""}${d.toFixed(1)}σ`);
       });
+      if (state.blendVoiceId && state.blendAmount > 0) {
+        shifts.unshift(`${Math.round(state.blendAmount * 100)}% → ${state.voices[state.blendVoiceId].label}`);
+      }
       const shiftStr = shifts.length ? shifts.slice(0, 4).join(", ") + (shifts.length > 4 ? ` +${shifts.length - 4}` : "") : "No shifts (base voice)";
       $("recipeSummary").innerHTML = `<strong>${voice.label}</strong> &nbsp;·&nbsp; ${modeLabel} &nbsp;·&nbsp; ${shiftStr}`;
     }
@@ -1538,6 +1654,8 @@
           groups[5].items.push(v);
         }
       }
+
+      renderBlendDropdown();
 
       let hasCurrent = false;
       for (const g of groups) {
@@ -2033,7 +2151,17 @@
       await encodeAudioBlob(state.pendingFile, state.pendingFile.name, start, end, refText || null);
     });
 
-    async function encodeAudioBlob(blob, filename, startSec = null, endSec = null, refText = null) {
+    $("blendSelect").addEventListener("change", (e) => setBlend(e.target.value, state.blendAmount || DEFAULT_BLEND));
+    $("blendSlider").addEventListener("input", (e) => setBlend(state.blendVoiceId, Number(e.target.value) / 100));
+    $("blendUploadBtn").addEventListener("click", () => $("blendUpload").click());
+    $("blendUpload").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      e.target.value = "";
+      // 30s is plenty for a speaker embedding and keeps long recordings from being encoded whole
+      if (file) await encodeAudioBlob(file, file.name, 0, 30, null, true);
+    });
+
+    async function encodeAudioBlob(blob, filename, startSec = null, endSec = null, refText = null, asBlend = false) {
       showError(null);
       $("encodeStatus").textContent = "Encoding voice…";
       try {
@@ -2060,7 +2188,8 @@
         state.voices[voiceObj.id] = voiceObj;
         state.voiceOrder.push(voiceObj.id);
         renderVoiceDropdown($("voiceFilterInput").value);
-        selectVoice(voiceObj.id);
+        if (asBlend) setBlend(voiceObj.id, state.blendAmount || DEFAULT_BLEND);
+        else selectVoice(voiceObj.id);
         $("encodeStatus").textContent = `Encoded ${data.duration_sec.toFixed(1)}s${data.has_icl ? " (ICL + x-vec)" : " (x-vec)"}`;
       } catch (err) {
         $("encodeStatus").textContent = "";
@@ -2516,7 +2645,7 @@
     });
 
     // Export safetensors helper
-    async function exportSafetensors(embeddingId, targets, attributeDeltas, preserveNorm, name) {
+    async function exportSafetensors(embeddingId, targets, attributeDeltas, preserveNorm, name, blendVoiceId, blendAmount) {
       showError(null);
       try {
         const res = await fetch("/api/export-embedding", {
@@ -2527,6 +2656,8 @@
             targets,
             attribute_deltas: attributeDeltas,
             preserve_norm: preserveNorm,
+            blend_embedding_id: blendVoiceId,
+            blend_amount: blendAmount,
             name,
           }),
         });
@@ -2556,7 +2687,9 @@
         state.targets.slice(),
         state.attrDeltas.slice(),
         $("preserveNormToggle").checked,
-        `steered_${voice.id}`
+        `steered_${voice.id}`,
+        state.blendVoiceId,
+        state.blendAmount
       );
     }
     $("exportCurrentBtn").addEventListener("click", exportCurrentHandler);
@@ -2592,13 +2725,19 @@
       const targetsSnapshot = state.targets.slice();
       const attrDeltasSnapshot = state.attrDeltas.slice();
       const voice = state.voices[state.currentVoiceId];
+      const blendVoiceId = voice.id === "none" ? null : state.blendVoiceId;
+      const blendAmount = blendVoiceId ? state.blendAmount : 0;
+      const blendLabel = blendVoiceId ? state.voices[blendVoiceId].label : "";
 
-      try {
+      const takeCount = blendAmount > 0 ? parseInt($("blendTakes").value, 10) : 1;
+      const takes = [];
+
+      const generateTake = async (seed) => {
         const res = await fetch("/api/generate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
-            embedding_id: state.currentVoiceId,
+            embedding_id: voice.id,
             targets: targetsSnapshot,
             attribute_deltas: attrDeltasSnapshot,
             text,
@@ -2607,6 +2746,8 @@
             preserve_norm: preserveNorm,
             use_icl: useIcl,
             seed,
+            blend_embedding_id: blendVoiceId,
+            blend_amount: blendAmount,
           }),
         });
 
@@ -2618,10 +2759,8 @@
         const wavBlob = await res.blob();
         const genTime = res.headers.get("X-Generation-Time") || ((performance.now() - startTs) / 1000).toFixed(2);
         const usedSeed = parseInt(res.headers.get("X-Seed-Used") || String(seed), 10);
-        if (!useFixedSeed) {
-          $("seedInput").value = usedSeed;
-        }
         const audioUrl = URL.createObjectURL(wavBlob);
+        const positionHeader = res.headers.get("X-Blend-Position");
 
         // Compute compact slider deltas relative to base voice (PCA + Attributes)
         const deltas = [];
@@ -2639,29 +2778,45 @@
           }
         });
 
-        state.history.unshift({
+        takes.push({
           id: Date.now(),
-          voiceId: state.currentVoiceId,
+          voiceId: voice.id,
           voiceLabel: voice.label,
           text,
           instruct,
           language,
-          seed,
+          seed: usedSeed,
           preserveNorm,
           targets: targetsSnapshot,
           attrDeltas: attrDeltasSnapshot,
           deltas,
+          blendVoiceId,
+          blendAmount,
+          blendLabel,
+          blendPosition: positionHeader === null ? null : parseFloat(positionHeader),
           genTime,
           audioUrl,
         });
+      };
 
-        renderHistory(true);
-        $("genTimer").textContent = `Done in ${genTime}s`;
+      try {
+        for (let i = 0; i < takeCount; i++) {
+          if (takeCount > 1) btn.innerHTML = `<span class="spinner"></span><span>Take ${i + 1} of ${takeCount}…</span>`;
+          await generateTake((seed + i) % 2147483648);
+        }
+        if (!useFixedSeed) $("seedInput").value = seed;
+        $("genTimer").textContent = `Done in ${((performance.now() - startTs) / 1000).toFixed(1)}s`;
       } catch (err) {
         showError(err.message);
         $("genTimer").textContent = "";
       } finally {
         clearInterval(timerInterval);
+        // Keep whatever finished, ordered from closest-to-A to closest-to-B
+        if (takes.length) {
+          takes.sort((x, y) => (x.blendPosition ?? 0) - (y.blendPosition ?? 0));
+          state.history.unshift(...takes);
+          renderHistory(true);
+        }
         state.isGenerating = false;
         btn.disabled = false;
         btn.innerHTML = `<span id="generateBtnLabel">Generate Speech</span><span class="kbd-hint">⌘↵</span>`;
@@ -2693,7 +2848,16 @@
                   return `<span class="delta-tag ${cls}">${d.label} ${sign}${d.diffSigma.toFixed(2)}σ</span>`;
                 })
                 .join("")
-            : `<span class="delta-tag">Base voice (no shift)</span>`;
+            : item.blendVoiceId && item.blendAmount > 0
+              ? ""
+              : `<span class="delta-tag">Base voice (no shift)</span>`;
+
+        const blendHtml = item.blendVoiceId
+          ? `<span class="delta-tag pos">${Math.round(item.blendAmount * 100)}% → ${item.blendLabel}</span>` +
+            (item.blendPosition === null
+              ? ""
+              : `<span class="delta-tag" title="Speaker embedding of this clip, measured on the line from voice A (0%) to voice B (100%)">Sounds ${Math.round(item.blendPosition * 100)}% of the way to B</span>`)
+          : "";
 
         const exportBtnHtml = item.voiceId === "none"
           ? ""
@@ -2705,10 +2869,11 @@
             <span class="history-meta">seed=${item.seed} · ${item.genTime}s · ${item.voiceId === "none" ? "pure-instruct" : (item.preserveNorm ? "norm-locked" : "free-norm")}</span>
           </div>
           <div class="history-text">"${item.text}"${item.instruct ? ` — [${item.instruct}]` : ""}</div>
-          <div class="delta-tags">${deltaHtml}</div>
+          <div class="delta-tags">${blendHtml}${deltaHtml}</div>
           <audio controls src="${item.audioUrl}"></audio>
           <div class="btn-row">
             <a class="btn btn-sm" href="${item.audioUrl}" download="qwen3_pca_${item.id}.wav" style="text-decoration:none;">Download WAV</a>
+            <button class="btn btn-sm" type="button" data-ref-idx="${idx}" title="Downloads this clip as reference.wav and its exact text as reference.txt, ready to use as a cloning reference">Save as Reference (.wav + .txt)</button>
             ${exportBtnHtml}
             <button class="btn btn-sm" type="button" data-load-idx="${idx}">Load Sliders</button>
           </div>
@@ -2729,7 +2894,23 @@
       container.querySelectorAll("[data-export-idx]").forEach((btn) => {
         btn.addEventListener("click", () => {
           const item = state.history[parseInt(btn.dataset.exportIdx, 10)];
-          exportSafetensors(item.voiceId, item.targets, item.attrDeltas || [], item.preserveNorm, `clip_${item.id}`);
+          exportSafetensors(item.voiceId, item.targets, item.attrDeltas || [], item.preserveNorm, `clip_${item.id}`, item.blendVoiceId, item.blendAmount);
+        });
+      });
+
+      container.querySelectorAll("[data-ref-idx]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const item = state.history[parseInt(btn.dataset.refIdx, 10)];
+          const textUrl = URL.createObjectURL(new Blob([item.text], { type: "text/plain" }));
+          for (const [href, name] of [[item.audioUrl, "reference.wav"], [textUrl, "reference.txt"]]) {
+            const a = document.createElement("a");
+            a.href = href;
+            a.download = name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+          }
+          setTimeout(() => URL.revokeObjectURL(textUrl), 1000);
         });
       });
 
@@ -2750,6 +2931,7 @@
               updateAttrDisplay(j);
             });
             $("preserveNormToggle").checked = item.preserveNorm;
+            setBlend(state.voices[item.blendVoiceId] ? item.blendVoiceId : null, item.blendAmount);
             drawPcaMap();
           }
         });

@@ -13,6 +13,7 @@ By running PCA across 109 multi-speaker VCTK voices (`545` utterances), we uncov
 - **Explore & steer visually** on an interactive **2D Voice Space Map** (click/drag across any pair of PCs, colored by gender or accent), **10 unsupervised PCA sliders (PC1–PC10)**, and **10 supervised Attribute Sliders** (*Gender*, *Age*, and 8 gender-orthogonalized *Accent* sliders: English, American, Scottish, Irish, Canadian, Northern Irish, South African, Indian).
 - **Start from any voice** — the PCA mean, 109 VCTK speakers (searchable & grouped), CustomVoice's 9 built-in speakers, an uploaded `.wav`/`.mp3` chunk, a live mic recording, or a previously saved `.safetensors` embedding.
 - **Compare models live in the UI** — switch between `Base` (high-fidelity ICL cloning + PCA steering), `CustomVoice` (style `instruct` + 9 built-in voices + PCA steering), and `VoiceDesign`.
+- **Blend two recordings into a new cloning reference**: keep voice A's audio and transcript in context, slide the embedding toward voice B, and save the result as `reference.wav` + `reference.txt`.
 - **Export & re-import steered embeddings** as `.safetensors` (`speaker_embedding`, shape `(2048,)`, `float32`) to reuse in downstream TTS pipelines.
 
 ---
@@ -92,6 +93,24 @@ Use the **model selector in the top bar** to switch between Qwen3-TTS 1.7B varia
 4. Keep **Fixed Seed** enabled while adjusting sliders so differences come from the embedding shift rather than sampling randomness, and keep **Preserve Norm** checked to avoid out-of-distribution distortion.
 5. Click **Export Current (`.safetensors`)** (or per-clip export in Comparison History) to save the steered `(2048,)` `speaker_embedding` tensor.
 
+### Making a New Reference From Two Voices
+Inputs: `reference-a.wav` + its transcript, and `reference-b.wav` (no transcript needed).
+
+1. **Model**: select **`Base`**, the only variant that uses A's audio and transcript (ICL).
+2. **Voice A**: **Upload Audio**, paste the **Reference Transcript**, click **Extract Embedding**.
+3. **Voice B**: **Upload Voice B** in the blend panel. The first 30s are used, and the slider starts at 80%.
+4. **Text**: enter what the new reference should say. This becomes `reference.txt`.
+5. **Generate**: makes 4 takes by default, listed from closest-to-A to closest-to-B.
+6. **Save as Reference (.wav + .txt)** on the take you like. Use the pair like any real recording.
+
+**The slider is not linear.** A's audio tokens also carry A's identity and compete with the embedding, so each take tends to land near A or well toward B. Share of takes that moved at least 40% of the way to B (3 VCTK voice pairs, 12 takes per setting):
+
+| Slider | 50% | 60% | 70% | 80% | 90% | 100% |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Moved | 0/12 | 0/12 | 6/12 | 6/12 | 8/12 | 9/12 |
+
+Each clip shows "Sounds N% of the way to B", measured by re-encoding it with the speaker encoder. Turning **ICL** off makes the slider smoother, but A's delivery is no longer in context.
+
 ---
 
 ## Project Structure
@@ -101,7 +120,7 @@ Use the **model selector in the top bar** to switch between Qwen3-TTS 1.7B varia
 ├── build_pca.py         # Offline VCTK streaming, embedding extraction, SVD PCA & correlations
 ├── app.py               # FastAPI server with x-vector injection, ICL, & live model switching
 ├── speaker_encoder.py   # 2048-D speaker encoder wrapper (standalone or local Base fallback)
-├── steering.py          # Float32 PCA projection, norm-preserving steering, audio decoding
+├── steering.py          # Float32 PCA projection, norm-preserving steering, voice blending, audio decoding
 ├── static/
 │   └── index.html       # Single-page vanilla HTML/CSS/JS studio UI (no build step)
 └── data/

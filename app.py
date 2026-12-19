@@ -27,11 +27,14 @@ from safetensors.torch import save as safetensors_save
 
 from speaker_encoder import SpeakerEncoder
 from steering import (
+    blend_embeddings,
+    blend_position,
     get_best_device,
     get_preferred_dtype,
     load_audio_bytes,
     project_embedding,
     steer_embedding,
+    trim_silence,
 )
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -140,6 +143,8 @@ class GenerateRequest(BaseModel):
     preserve_norm: bool = True
     use_icl: bool = True
     seed: Optional[int] = 42
+    blend_embedding_id: Optional[str] = None
+    blend_amount: float = Field(0.0, ge=0.0, le=1.0)
 
 
 class ExportEmbeddingRequest(BaseModel):
@@ -147,6 +152,8 @@ class ExportEmbeddingRequest(BaseModel):
     targets: List[float]
     attribute_deltas: Optional[List[float]] = None
     preserve_norm: bool = True
+    blend_embedding_id: Optional[str] = None
+    blend_amount: float = Field(0.0, ge=0.0, le=1.0)
     name: str = "steered_voice"
 
 
@@ -717,10 +724,47 @@ def _run_tts_generation(
             wavs, rate = cv.model.speech_tokenizer.decode([{"audio_codes": codes[0]}])
             wav = np.asarray(wavs[0], dtype=np.float32)
 
+    wav = trim_silence(wav, int(rate))
     buf = io.BytesIO()
     sf.write(buf, wav, int(rate), format="WAV", subtype="PCM_16")
     elapsed = time.perf_counter() - t0
     return buf.getvalue(), int(rate), elapsed, gen_mode
+
+
+def _measure_blend(wav_bytes: bytes, voice_a: np.ndarray, voice_b: np.ndarray) -> Optional[float]:
+    """Re-encode a generated clip and report where it landed between voices A (0) and B (1)."""
+    assert state.speaker_encoder is not None
+    wav, sr = load_audio_bytes(wav_bytes)
+    return blend_position(state.speaker_encoder.encode(wav, sr), voice_a, voice_b)
+
+
+def _resolve_embedding(
+    req: GenerateRequest | ExportEmbeddingRequest,
+) -> tuple[np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Steer the base voice with the sliders, then slide the result toward the blend voice.
+
+    Returns (final embedding, steered base voice A, blend voice B or None).
+    """
+    base_emb = state.embeddings.get(req.embedding_id)
+    if base_emb is None:
+        raise HTTPException(status_code=404, detail=f"Unknown embedding_id: {req.embedding_id}")
+
+    steered = steer_embedding(
+        base_embedding=base_emb,
+        mean=state.pca_mean,
+        components=state.pca_components,
+        targets=req.targets,
+        preserve_norm=req.preserve_norm,
+        attribute_vectors=state.attr_vectors,
+        attribute_deltas=req.attribute_deltas,
+    )
+    if req.blend_embedding_id is None:
+        return steered, steered, None
+
+    blend_emb = state.embeddings.get(req.blend_embedding_id)
+    if blend_emb is None:
+        raise HTTPException(status_code=404, detail=f"Unknown blend_embedding_id: {req.blend_embedding_id}")
+    return blend_embeddings(steered, blend_emb, req.blend_amount), steered, blend_emb
 
 
 @app.post("/api/generate")
@@ -736,20 +780,9 @@ async def generate_speech(req: GenerateRequest):
             )
         steered = None
         icl_prompt = None
+        voice_a = voice_b = None
     else:
-        base_emb = state.embeddings.get(req.embedding_id)
-        if base_emb is None:
-            raise HTTPException(status_code=404, detail=f"Unknown embedding_id: {req.embedding_id}")
-
-        steered = steer_embedding(
-            base_embedding=base_emb,
-            mean=state.pca_mean,
-            components=state.pca_components,
-            targets=req.targets,
-            preserve_norm=req.preserve_norm,
-            attribute_vectors=state.attr_vectors,
-            attribute_deltas=req.attribute_deltas,
-        )
+        steered, voice_a, voice_b = _resolve_embedding(req)
         # Only apply ICL mode when the Base model is active
         icl_prompt = (
             state.icl_prompts.get(req.embedding_id)
@@ -770,19 +803,23 @@ async def generate_speech(req: GenerateRequest):
                 seed,
                 icl_prompt,
             )
+            position = (
+                await asyncio.to_thread(_measure_blend, wav_bytes, voice_a, voice_b)
+                if voice_b is not None
+                else None
+            )
         except Exception as exc:
             raise HTTPException(status_code=500, detail=f"TTS generation error: {exc}") from exc
 
-    return Response(
-        content=wav_bytes,
-        media_type="audio/wav",
-        headers={
-            "X-Generation-Time": f"{elapsed:.2f}",
-            "X-Sample-Rate": str(sr),
-            "X-Seed-Used": str(seed),
-            "X-Gen-Mode": gen_mode,
-        },
-    )
+    headers = {
+        "X-Generation-Time": f"{elapsed:.2f}",
+        "X-Sample-Rate": str(sr),
+        "X-Seed-Used": str(seed),
+        "X-Gen-Mode": gen_mode,
+    }
+    if position is not None:
+        headers["X-Blend-Position"] = f"{position:.3f}"
+    return Response(content=wav_bytes, media_type="audio/wav", headers=headers)
 
 
 @app.post("/api/import-embedding")
@@ -839,19 +876,7 @@ async def export_embedding(req: ExportEmbeddingRequest):
             detail="Pure VoiceDesign has no speaker embedding to export. Select a base voice first.",
         )
 
-    base_emb = state.embeddings.get(req.embedding_id)
-    if base_emb is None:
-        raise HTTPException(status_code=404, detail=f"Unknown embedding_id: {req.embedding_id}")
-
-    steered = steer_embedding(
-        base_embedding=base_emb,
-        mean=state.pca_mean,
-        components=state.pca_components,
-        targets=req.targets,
-        preserve_norm=req.preserve_norm,
-        attribute_vectors=state.attr_vectors,
-        attribute_deltas=req.attribute_deltas,
-    )
+    steered, _, _ = _resolve_embedding(req)
 
     tensor = torch.from_numpy(steered.astype(np.float32))
     raw_bytes = safetensors_save({"speaker_embedding": tensor})
